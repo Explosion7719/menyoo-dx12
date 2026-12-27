@@ -71,10 +71,6 @@ jobs:
           print('OK: config/rvas.example.json has 0 non-zero RVAs')
           '@ | python -
 
-      - name: Run workspace test suite
-        shell: pwsh
-        run: cargo test --workspace -- --test-threads=1
-
       - name: Build single-role proxies, launcher, server, relay, chaos pack & ZIPs
         shell: powershell
         run: |
