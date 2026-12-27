@@ -5662,6 +5662,12 @@ unsafe extern "system" fn late_attach_thread_proc(_param: *mut c_void) -> u32 {
     // cleanly outside the OS loader lock BEFORE waiting for late-attach fallback!
     if !PROXY_DETACHING.load(Ordering::Acquire) {
         install_early_input_iat_hooks();
+        // Controller hooks too, right away: the host may open its controllers a moment after the
+        // mods load, and a HID handle opened before our hooks are in place is never seen.
+        EARLY_CTRL_SCAN_STARTED.store(true, Ordering::Release);
+        let ctrl_on = early_init_controller_support_config_once()
+            && menyoo_dx12::config::controller_support_enabled();
+        scan_known_input_modules_silent(ctrl_on, true);
     }
     let la_cfg = read_proxy_late_attach_cfg();
     if !la_cfg.late_attach_hooks || !la_cfg.dx12_vtable_probe {
@@ -7410,6 +7416,9 @@ static ORIG_GET_MESSAGE_W: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_MESSAGE_A: AtomicUsize = AtomicUsize::new(0);
 static ORIG_WINMM_JOY_GET_POS_EX: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_PROC_ADDRESS: AtomicUsize = AtomicUsize::new(0);
+/// The host input runtime's own `GetProcAddress`, kept apart from the title's: the runtime can bind
+/// the title's import to a replacement that itself relies on this one.
+static ORIG_HOST_GET_PROC_ADDRESS: AtomicUsize = AtomicUsize::new(0);
 static ORIG_XINPUT_1_4: AtomicUsize = AtomicUsize::new(0);
 static ORIG_XINPUT_1_4_EX: AtomicUsize = AtomicUsize::new(0);
 static ORIG_XINPUT_9_1_0: AtomicUsize = AtomicUsize::new(0);
@@ -11645,6 +11654,43 @@ unsafe extern "system" fn hook_get_proc_address(
         return std::ptr::null_mut();
     }
     let orig: GetProcAddressFn = unsafe { std::mem::transmute(orig_ptr) };
+    unsafe { route_dynamic_lookup(orig, h_module, lp_proc_name) }
+}
+
+/// `hook_get_proc_address` for the host's own input runtime (`hook_host_input_runtime_iat_once`):
+/// input entry points go through our hooks, DXGI factory lookups pass straight through.
+unsafe extern "system" fn hook_host_get_proc_address(
+    h_module: *mut c_void,
+    lp_proc_name: *const u8,
+) -> *mut c_void {
+    const DXGI_FACTORY: &[u8] = b"CreateDXGIFactory";
+    let Some(_depth) = HookDepthGuard::try_enter() else {
+        return std::ptr::null_mut();
+    };
+    let orig_ptr = ORIG_HOST_GET_PROC_ADDRESS.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return std::ptr::null_mut();
+    }
+    let orig: GetProcAddressFn = unsafe { std::mem::transmute(orig_ptr) };
+    // `HIWORD(lpProcName) == 0` is an ordinal, not a string.
+    if (lp_proc_name as usize) > 0xFFFF
+        && DXGI_FACTORY
+            .iter()
+            .enumerate()
+            // SAFETY: a NUL-terminated name; the comparison stops at the first difference.
+            .all(|(i, &c)| unsafe { *lp_proc_name.add(i) } == c)
+    {
+        return unsafe { orig(h_module, lp_proc_name) };
+    }
+    unsafe { route_dynamic_lookup(orig, h_module, lp_proc_name) }
+}
+
+/// Looks `lp_proc_name` up through `orig` and routes tracked input entry points to our hooks.
+unsafe fn route_dynamic_lookup(
+    orig: GetProcAddressFn,
+    h_module: *mut c_void,
+    lp_proc_name: *const u8,
+) -> *mut c_void {
     // If re-entered on the same thread (e.g. via a third-party detour inside `orig`),
     // return the raw OS export directly without wrapping or running early module scans!
     let Some(_gpa_guard) = GetProcAddrHookGuard::try_enter() else {
@@ -11997,6 +12043,16 @@ fn extract_dll_basename_lower<'a>(raw: &[u8], out: &'a mut [u8; 96]) -> Option<&
         *dst = src.to_ascii_lowercase();
     }
     std::str::from_utf8(&out[..slice.len()]).ok()
+}
+
+/// Claims `orig_slot` for an import bound to `target`; false when it already holds another function.
+/// Every module shares one original per function. When the title's import was bound to the host
+/// runtime's own replacement, sending the runtime's calls there would make it call itself forever.
+fn claim_shared_original(orig_slot: &AtomicUsize, target: usize) -> bool {
+    match orig_slot.compare_exchange(0, target, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => true,
+        Err(orig) => orig == target,
+    }
 }
 
 fn patch_iat_slot(slot_ptr: *mut usize, hook_fn: usize, orig_slot: &AtomicUsize) -> bool {
@@ -12827,6 +12883,21 @@ fn claim_module_phases(base: usize, want_phases: u8) -> u8 {
 /// Loader-lock-safe two-phase IAT hooker for a single PE module (deduplicated per `(base, phase)`).
 /// Never performs file I/O, never calls `LoadLibrary`, and never self-hooks `dxgi.dll`.
 fn hook_module_input_iat_once_ex(base: usize, include_ctrl: bool, allow_file_io: bool) -> u64 {
+    hook_module_iat_once(base, include_ctrl, allow_file_io, false)
+}
+
+/// Hooks the input imports of the host's own input runtime (`is_host_input_runtime`), leaving its
+/// DXGI factory lookups alone: that DLL also owns the host's swapchain and frame-generation setup.
+fn hook_host_input_runtime_iat_once(base: usize, include_ctrl: bool) -> u64 {
+    hook_module_iat_once(base, include_ctrl, true, true)
+}
+
+fn hook_module_iat_once(
+    base: usize,
+    include_ctrl: bool,
+    allow_file_io: bool,
+    input_only: bool,
+) -> u64 {
     let want = if include_ctrl {
         MODULE_PHASE_CORE | MODULE_PHASE_CTRL
     } else {
@@ -12836,7 +12907,7 @@ fn hook_module_input_iat_once_ex(base: usize, include_ctrl: bool, allow_file_io:
     if phases == 0 {
         return 0;
     }
-    let bits = hook_module_input_iat_phases(base, phases, allow_file_io);
+    let bits = hook_module_input_iat_phases(base, phases, allow_file_io, input_only);
     if bits != 0 {
         HOOKED_TARGET_BITS.fetch_or(bits, Ordering::Relaxed);
     }
@@ -12866,11 +12937,30 @@ fn should_scan_enumerated_module_path(path_lower: &str) -> (bool, bool) {
     (false, false)
 }
 
+/// Lowercases the full path of a loaded module (null = the host `.exe`) into `out` as ASCII
+/// (`?` for any other character) and returns its length.
+fn module_path_lower(h: *mut c_void, out: &mut [u8; 260]) -> Option<usize> {
+    let mut wpath = [0u16; 260];
+    let n = unsafe { GetModuleFileNameW(h, wpath.as_mut_ptr(), wpath.len() as u32) as usize };
+    if n == 0 || n >= wpath.len() {
+        return None;
+    }
+    for (dst, &cu) in out.iter_mut().zip(&wpath[..n]) {
+        *dst = if cu <= 0x7F {
+            (cu as u8).to_ascii_lowercase()
+        } else {
+            b'?'
+        };
+    }
+    Some(n)
+}
+
 /// Outside-`DllMain` process-module sweep catching side-by-side copies of our allowlisted input
-/// libraries (`SDL3.dll`, `SDL2.dll`, `hidapi.dll`, `SDL3_hidapi.dll`) without ever touching
-/// third-party overlays, hooks, drivers, or Windows system DLLs.
+/// libraries (`SDL3.dll`, `SDL2.dll`, `hidapi.dll`, `SDL3_hidapi.dll`) and the host's own input
+/// runtime (`is_host_input_runtime`) without ever touching third-party overlays, hooks, drivers,
+/// or Windows system DLLs.
 fn scan_enumerated_input_modules_outside_dllmain(include_ctrl: bool) {
-    let mut mods: [*mut c_void; 128] = [std::ptr::null_mut(); 128];
+    let mut mods: [*mut c_void; 512] = [std::ptr::null_mut(); 512];
     let mut needed = 0u32;
     let ok = unsafe {
         K32EnumProcessModules(
@@ -12886,45 +12976,42 @@ fn scan_enumerated_input_modules_outside_dllmain(include_ctrl: bool) {
     let count = ((needed as usize) / std::mem::size_of::<*mut c_void>()).min(mods.len());
     let self_hmod = DLL_HMODULE.load(Ordering::Relaxed);
     let main_base = unsafe { GetModuleHandleW(std::ptr::null()) as usize };
-    let mut wpath = [0u16; 260];
+    let mut exe_lower = [0u8; 260];
+    let exe_path = module_path_lower(std::ptr::null_mut(), &mut exe_lower)
+        .and_then(|n| std::str::from_utf8(&exe_lower[..n]).ok());
     let mut lower = [0u8; 260];
     for &h in &mods[..count] {
         let base = h as usize;
         if base < 0x10000 || base == main_base || (self_hmod != 0 && base == self_hmod) {
             continue;
         }
-        let n = unsafe { GetModuleFileNameW(h, wpath.as_mut_ptr(), wpath.len() as u32) as usize };
-        if n == 0 || n >= wpath.len() {
+        let Some(len) = module_path_lower(h, &mut lower) else {
             continue;
-        }
-        let mut len = 0usize;
-        for &cu in &wpath[..n] {
-            if len >= lower.len() {
-                break;
-            }
-            lower[len] = if cu <= 0x7F {
-                (cu as u8).to_ascii_lowercase()
-            } else {
-                b'?'
-            };
-            len += 1;
-        }
+        };
         let Ok(path_str) = std::str::from_utf8(&lower[..len]) else {
             continue;
         };
         let (should_scan, allow_file_io) = should_scan_enumerated_module_path(path_str);
         if should_scan {
             hook_module_input_iat_once_ex(base, include_ctrl, allow_file_io);
+        } else if exe_path.is_some_and(|exe| is_host_input_runtime(base, path_str, exe)) {
+            hook_host_input_runtime_iat_once(base, include_ctrl);
         }
     }
 }
 
-/// Zero-allocation, zero-TLS PE import check deciding whether the host `.exe` (`main_base`)
-/// statically imports `hid.dll` for direct Win32 HID handle I/O. Dedicated HID/gamepad libraries
-/// (`SDL3.dll`, `SDL2.dll`, `hidapi.dll`, `SDL3_hidapi.dll`) always retain file-I/O hooks
-/// unconditionally, while non-HID host runtimes & translation layers keep 100% of their disk,
-/// save, shader, and guest file-system I/O (`CreateFileW`/`ReadFile`/`CloseHandle`) untouched!
+/// Decides whether the host `.exe` (`main_base`) statically imports `hid.dll` for direct Win32 HID
+/// handle I/O. Dedicated HID/gamepad libraries (`SDL3.dll`, `SDL2.dll`, `hidapi.dll`,
+/// `SDL3_hidapi.dll`) always retain file-I/O hooks unconditionally, while non-HID host runtimes &
+/// translation layers keep 100% of their disk, save, shader, and guest file-system I/O
+/// (`CreateFileW`/`ReadFile`/`CloseHandle`) untouched!
 fn pe_module_uses_direct_hid_io(base: usize) -> bool {
+    pe_module_imports(base, "hid.dll", None)
+}
+
+/// Zero-allocation, zero-TLS PE import check: whether the module at `base` statically imports
+/// `want_dll` (lowercase basename) and, when `want_fn` is given, that function by name from it.
+fn pe_module_imports(base: usize, want_dll: &str, want_fn: Option<&str>) -> bool {
     if base < 0x10000 || proxy_safe_read::<u16>(base) != Some(0x5A4D) {
         return false;
     }
@@ -12965,6 +13052,7 @@ fn pe_module_uses_direct_hid_io(base: usize) -> bool {
     }
     let mut dll_raw_buf = [0u8; 256];
     let mut dll_lower_buf = [0u8; 96];
+    let mut fn_raw_buf = [0u8; 128];
     for desc_idx in 0..1024usize {
         let Some(desc_rva) = import_rva.checked_add(desc_idx * DESC_SIZE) else {
             break;
@@ -12990,11 +13078,67 @@ fn pe_module_uses_direct_hid_io(base: usize) -> bool {
         else {
             continue;
         };
-        if dll_base == "hid.dll" {
+        if dll_base != want_dll {
+            continue;
+        }
+        let Some(want_fn) = want_fn else {
             return true;
+        };
+        let ilt_rva = desc.original_first_thunk as usize;
+        if ilt_rva == 0 {
+            continue;
+        }
+        for thunk_idx in 0..8192usize {
+            let thunk_rva = ilt_rva + thunk_idx * 8;
+            if thunk_rva + 8 > size_of_image {
+                break;
+            }
+            let Some(thunk) = proxy_safe_read::<u64>(base + thunk_rva) else {
+                break;
+            };
+            if thunk == 0 {
+                break;
+            }
+            if (thunk & (1u64 << 63)) != 0 {
+                continue; // Imported by ordinal: no name to compare.
+            }
+            if read_pe_cstr_buf(base, (thunk as usize).saturating_add(2), size_of_image, &mut fn_raw_buf)
+                .is_some_and(|n| &fn_raw_buf[..n] == want_fn.as_bytes())
+            {
+                return true;
+            }
         }
     }
     false
+}
+
+/// Whether `path_lower` names a DLL lying directly beside the host `.exe` (`exe_path_lower`, both
+/// lowercase) that may be the host's own runtime. System DLL names are refused: a file with such a
+/// name beside the `.exe` is a proxy, wrapper or overlay, whose IAT must never be patched.
+fn is_host_sibling_runtime_path(path_lower: &str, exe_path_lower: &str) -> bool {
+    let (Some((dir, name)), Some((exe_dir, _))) = (
+        path_lower.rsplit_once(['\\', '/']),
+        exe_path_lower.rsplit_once(['\\', '/']),
+    ) else {
+        return false;
+    };
+    let Some(stem) = name.strip_suffix(".dll") else {
+        return false;
+    };
+    const REFUSED_PREFIXES: [&str; 14] = [
+        "dxgi", "d3d", "dinput", "xinput", "gameinput", "version", "winmm", "winhttp", "wininet",
+        "dsound", "reshade", "specialk", "optiscaler", "menyoo",
+    ];
+    dir == exe_dir && !REFUSED_PREFIXES.iter().any(|p| stem.starts_with(p))
+}
+
+/// Whether the loaded module at `base` is the host's own input runtime: some hosts keep only the
+/// title in the `.exe` and read keyboard, mouse and controllers in a DLL beside it, so the `.exe`'s
+/// own IAT has none of the input imports. Such a DLL reads both raw input and HID devices.
+fn is_host_input_runtime(base: usize, path_lower: &str, exe_path_lower: &str) -> bool {
+    is_host_sibling_runtime_path(path_lower, exe_path_lower)
+        && pe_module_uses_direct_hid_io(base)
+        && pe_module_imports(base, "user32.dll", Some("RegisterRawInputDevices"))
 }
 
 fn scan_known_input_modules_silent(include_ctrl: bool, outside_dllmain: bool) {
@@ -13032,7 +13176,7 @@ fn reverify_main_exe_input_iat(include_ctrl: bool) -> u64 {
         MODULE_PHASE_CORE
     };
     let main_allow_file_io = include_ctrl && pe_module_uses_direct_hid_io(main_base);
-    let reclaimed = hook_module_input_iat_phases(main_base, phases, main_allow_file_io);
+    let reclaimed = hook_module_input_iat_phases(main_base, phases, main_allow_file_io, false);
     if reclaimed != 0 {
         HOOKED_TARGET_BITS.fetch_or(reclaimed, Ordering::Relaxed);
     }
@@ -13093,7 +13237,12 @@ fn scan_late_input_modules_and_log() {
     }
 }
 
-fn hook_module_input_iat_phases(base: usize, phases: u8, allow_file_io: bool) -> u64 {
+fn hook_module_input_iat_phases(
+    base: usize,
+    phases: u8,
+    allow_file_io: bool,
+    input_only: bool,
+) -> u64 {
     let want_core = (phases & MODULE_PHASE_CORE) != 0;
     let want_ctrl = (phases & MODULE_PHASE_CTRL) != 0;
     if !want_core && !want_ctrl {
@@ -13145,11 +13294,12 @@ fn hook_module_input_iat_phases(base: usize, phases: u8, allow_file_io: bool) ->
     }
 
     // 3. Walk IMAGE_IMPORT_DESCRIPTOR table with strict bounds checks & zero heap allocations.
-    let hook_dxgi_iat = should_hook_dxgi_iat(
-        is_non_primary_dxgi_mode(),
-        is_version_proxy_mode(),
-        has_external_dxgi_or_optiscaler(),
-    );
+    let hook_dxgi_iat = !input_only
+        && should_hook_dxgi_iat(
+            is_non_primary_dxgi_mode(),
+            is_version_proxy_mode(),
+            has_external_dxgi_or_optiscaler(),
+        );
     const DESC_SIZE: usize = std::mem::size_of::<ImageImportDescriptor>();
     let mut dll_raw_buf = [0u8; 256];
     let mut dll_lower_buf = [0u8; 96];
@@ -13294,7 +13444,16 @@ fn hook_module_input_iat_phases(base: usize, phases: u8, allow_file_io: bool) ->
                     want_core
                 };
                 if allow {
-                    let (orig_slot, hook_fn, _label) = t.spec();
+                    let (mut orig_slot, mut hook_fn, _label) = t.spec();
+                    if input_only {
+                        if matches!(t, IatHookTarget::GetProcAddress) {
+                            orig_slot = &ORIG_HOST_GET_PROC_ADDRESS;
+                            hook_fn = hook_host_get_proc_address as *const () as usize;
+                        }
+                        if !claim_shared_original(orig_slot, iat_val as usize) {
+                            continue;
+                        }
+                    }
                     if patch_iat_slot((base + iat_rva) as *mut usize, hook_fn, orig_slot) {
                         hooked_bits |= t.bit();
                     }
@@ -13343,6 +13502,56 @@ mod tests {
         assert_eq!(std::mem::size_of::<HidDAttributes>(), 12);
         assert_eq!(std::mem::size_of::<WinOverlapped>(), 32);
         assert_eq!(IatHookTarget::CloseHandle.bit(), 1u64 << 31);
+    }
+
+    #[test]
+    fn host_input_runtime_is_only_a_dll_beside_the_exe() {
+        let exe = r"d:\games\app\host.exe";
+        for ok in [r"d:\games\app\host_runtime.dll", r"d:\games\app\engine.dll"] {
+            assert!(is_host_sibling_runtime_path(ok, exe), "{ok}");
+        }
+        for refused in [
+            r"d:\games\app\mods\menu.dll",
+            r"d:\games\app\bin\streamline\sl.interposer.dll",
+            r"d:\games\host_runtime.dll",
+            r"c:\windows\system32\user32.dll",
+            r"d:\games\app\dxgi.dll",
+            r"d:\games\app\version.dll",
+            r"d:\games\app\winmm.dll",
+            r"d:\games\app\d3d12.dll",
+            r"d:\games\app\dinput8.dll",
+            r"d:\games\app\xinput1_4.dll",
+            r"d:\games\app\reshade64.dll",
+            r"d:\games\app\specialk64.dll",
+            r"d:\games\app\optiscaler.dll",
+            r"d:\games\app\menyoodx12.dll",
+            r"d:\games\app\host.exe",
+            "host_runtime.dll",
+        ] {
+            assert!(!is_host_sibling_runtime_path(refused, exe), "{refused}");
+        }
+    }
+
+    #[test]
+    fn shared_original_is_never_another_modules_replacement() {
+        let slot = AtomicUsize::new(0);
+        assert!(claim_shared_original(&slot, 0x1000));
+        assert!(claim_shared_original(&slot, 0x1000));
+        assert!(!claim_shared_original(&slot, 0x2000));
+        assert_eq!(slot.load(Ordering::Acquire), 0x1000);
+    }
+
+    #[test]
+    fn pe_import_check_reads_dll_and_function_names() {
+        let user32 = unsafe { GetModuleHandleA(b"user32.dll\0".as_ptr()) as usize };
+        let main = unsafe { GetModuleHandleW(std::ptr::null()) as usize };
+        assert!(user32 != 0 && main != 0);
+        // The test program links `kernel32!GetProcAddress` itself.
+        assert!(pe_module_imports(main, "kernel32.dll", None));
+        assert!(pe_module_imports(main, "kernel32.dll", Some("GetProcAddress")));
+        assert!(!pe_module_imports(main, "kernel32.dll", Some("NoSuchFunction")));
+        assert!(!pe_module_imports(main, "no_such.dll", None));
+        assert!(!is_host_input_runtime(user32, r"c:\windows\system32\user32.dll", r"d:\app\host.exe"));
     }
 
     #[test]
