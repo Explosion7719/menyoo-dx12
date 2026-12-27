@@ -38,6 +38,14 @@ Menyoo DX12 supports three install methods from the same universal binary so it 
   - Copy and rename `dxgi.dll` to **`menyoo.dll`** (or **`MenyooDX12.dll`**) inside your runner's `mods\` folder.
   - Place `menyooStuff\` either inside `mods\` or in the parent runner folder.
   - When loaded under a name other than `dxgi.dll`, Menyoo hooks DXGI automatically without touching `dxgi.dll` — including late-attach fallback if injected mid-game after the swapchain already exists.
+  - **Runners that keep input and rendering in a runtime DLL beside the game `.exe`** (no `bin\` folder): use the `mods\` folder in that same folder. Menyoo finds the runtime DLL by itself, so keyboard, mouse and controller are isolated while the menu is open:
+
+    ```text
+    <folder with the game .exe and its runtime DLL>/
+    └── mods/
+        ├── MenyooDX12.dll
+        └── menyooStuff/
+    ```
 
 ### Changing the Open Hotkey
 
